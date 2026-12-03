@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# suspect — inspect untrusted repos inside a locked-down rootless Podman container.
+# Untrusted code lives only in a per-repo Podman volume; it is never written to the host FS.
+set -euo pipefail
+
+IMAGE=localhost/suspect-sandbox:latest
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+VOL_PREFIX=suspect-
+
+usage() {
+  cat <<EOF
+Usage: suspect <command> [args]
+
+  build                    Build the sandbox image
+  fetch <git-url> [name]   Clone a repo into an isolated volume (network ON only for the clone)
+  import <path> [name]     Copy a local dir/archive into a volume (via tar stream, no host mount)
+  shell <name> [--net]     Open a shell on the repo. Network is OFF unless --net is given
+  run <name> [--net] -- <cmd...>   Run one command in the sandbox
+  export <name> <path-in-repo> <host-dest>   Copy a file out (as plain data)
+  list                     List sandboxed repos
+  rm <name>                Delete a repo's volume
+EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+vol() { echo "${VOL_PREFIX}$1"; }
+need_image() { podman image exists "$IMAGE" || die "image missing; run: suspect build"; }
+need_vol() { podman volume exists "$(vol "$1")" || die "no such repo: $1 (see: suspect list)"; }
+
+# Common hardening flags
+base_flags() {
+  local name=$1
+  echo --rm --interactive \
+    --hostname suspect \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges \
+    --read-only \
+    --mount type=tmpfs,destination=/home/analyst,tmpfs-mode=1777 \
+    --memory=4g --pids-limit=1024 --cpus=2 \
+    --user 1000:1000 \
+    -v "$(vol "$name"):/work:U" \
+    -w /work
+}
+
+net_flag() { [[ ${1:-} == --net ]] && echo "--network=pasta" || echo "--network=none"; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  build)
+    podman build -t "$IMAGE" -f "$HERE/Containerfile" "$HERE"
+    ;;
+
+  fetch)
+    [[ $# -ge 1 ]] || die "usage: suspect fetch <git-url> [name]"
+    need_image
+    url=$1; name=${2:-$(basename "${url%.git}")}
+    [[ $url =~ ^https:// ]] || die "only https:// URLs are allowed"
+    podman volume exists "$(vol "$name")" && die "repo '$name' already exists"
+    podman volume create "$(vol "$name")" >/dev/null
+    # shellcheck disable=SC2046
+    podman run $(base_flags "$name") --network=pasta "$IMAGE" \
+      git clone --no-recurse-submodules -- "$url" /work/repo
+    echo "fetched into volume $(vol "$name"). Next: suspect shell $name"
+    ;;
+
+  import)
+    [[ $# -ge 1 ]] || die "usage: suspect import <path> [name]"
+    need_image
+    src=$1; name=${2:-$(basename "$src")}; name=${name%%.*}
+    podman volume exists "$(vol "$name")" && die "repo '$name' already exists"
+    podman volume create "$(vol "$name")" >/dev/null
+    # Archives are extracted inside the container, dirs are tar-streamed in.
+    # shellcheck disable=SC2046
+    if [[ -d $src ]]; then
+      tar -C "$src" -cf - . | podman run $(base_flags "$name") --network=none "$IMAGE" \
+        sh -c 'mkdir -p repo && tar -C repo --no-same-owner --no-same-permissions -xf -'
+    elif [[ -f $src ]]; then
+      case "$src" in
+        *.zip) inner='cat > /tmp/a.zip && mkdir -p repo && unzip -q /tmp/a.zip -d repo' ;;
+        *)     inner='mkdir -p repo && tar -C repo --no-same-owner --no-same-permissions -xaf -' ;;
+      esac
+      podman run $(base_flags "$name") --network=none "$IMAGE" sh -c "$inner" < "$src"
+    else
+      die "not found: $src"
+    fi
+    echo "imported into volume $(vol "$name"). Next: suspect shell $name"
+    ;;
+
+  shell)
+    [[ $# -ge 1 ]] || die "usage: suspect shell <name> [--net]"
+    need_image; need_vol "$1"
+    [[ ${2:-} == --net ]] && echo "WARNING: network enabled — code can reach the internet and your LAN." >&2
+    # shellcheck disable=SC2046
+    podman run $(base_flags "$1") --tty $(net_flag "${2:-}") -w /work/repo "$IMAGE" bash
+    ;;
+
+  run)
+    [[ $# -ge 1 ]] || die "usage: suspect run <name> [--net] -- <cmd...>"
+    need_image; need_vol "$1"; name=$1; shift
+    net=""; [[ ${1:-} == --net ]] && { net=--net; shift; }
+    [[ ${1:-} == -- ]] && shift
+    # shellcheck disable=SC2046
+    podman run $(base_flags "$name") $(net_flag "$net") -w /work/repo "$IMAGE" "$@"
+    ;;
+
+  export)
+    [[ $# -eq 3 ]] || die "usage: suspect export <name> <path-in-repo> <host-dest>"
+    need_image; need_vol "$1"
+    [[ -e $3 ]] && die "destination exists: $3"
+    # Stream file contents only (no symlinks, no perms) and strip exec bit
+    # shellcheck disable=SC2046
+    podman run $(base_flags "$1") --network=none "$IMAGE" \
+      sh -c 'f="/work/repo/$1"; [ -f "$f" ] && [ ! -L "$f" ] || { echo "not a regular file" >&2; exit 1; }; cat -- "$f"' _ "$2" > "$3"
+    chmod 0644 "$3"
+    echo "exported to $3 (treat as untrusted data)"
+    ;;
+
+  list)
+    podman volume ls --format '{{.Name}}' | sed -n "s/^${VOL_PREFIX}//p"
+    ;;
+
+  rm)
+    [[ $# -eq 1 ]] || die "usage: suspect rm <name>"
+    need_vol "$1"; podman volume rm "$(vol "$1")"
+    ;;
+
+  ""|-h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac
