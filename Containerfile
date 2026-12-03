@@ -3,7 +3,15 @@ FROM registry.fedoraproject.org/fedora:44
 RUN dnf -y install --setopt=install_weak_deps=False \
         git ripgrep file less vim-minimal tree jq binutils strace \
         python3 python3-pip nodejs npm unzip xz \
+        yara python3.12 \
     && dnf clean all
+
+# GuardDog (Datadog) — malicious npm/PyPI package heuristics, in its own venv
+RUN python3.12 -m venv /opt/guarddog \
+ && /opt/guarddog/bin/pip install --no-cache-dir guarddog \
+ && cp -r /opt/guarddog/lib/python3.12/site-packages/guarddog/analyzer/metadata/resources /opt/guarddog-cache \
+ && (GUARDDOG_TOP_PACKAGES_CACHE_LOCATION=/opt/guarddog-cache /opt/guarddog/bin/guarddog --version || true) \
+ && chmod -R a+rX /opt/guarddog-cache
 
 # Global git config: never run hooks / fsmonitor / external helpers from a repo
 RUN git config --system core.hooksPath /dev/null \

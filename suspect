@@ -16,6 +16,7 @@ Usage: suspect <command> [args]
   import <path> [name]     Copy a local dir/archive into a volume (via tar stream, no host mount)
   shell <name> [--net]     Open a shell on the repo. Network is OFF unless --net is given
   run <name> [--net] -- <cmd...>   Run one command in the sandbox
+  scan <name> [--net]      Scan for stealers/scam indicators (--net also checks dependencies)
   export <name> <path-in-repo> <host-dest>   Copy a file out (as plain data)
   list                     List sandboxed repos
   rm <name>                Delete a repo's volume
@@ -101,6 +102,16 @@ case "$cmd" in
     [[ ${1:-} == -- ]] && shift
     # shellcheck disable=SC2046
     podman run $(base_flags "$name") $(net_flag "$net") -w /work/repo "$IMAGE" "$@"
+    ;;
+
+  scan)
+    [[ $# -ge 1 ]] || die "usage: suspect scan <name> [--net]"
+    need_image; need_vol "$1"
+    # Scanner code is mounted read-only from the host so the repo can't tamper with it
+    # shellcheck disable=SC2046
+    podman run $(base_flags "$1") $(net_flag "${2:-}") \
+      -v "$HERE/scan:/opt/suspect:ro,Z" "$IMAGE" \
+      bash /opt/suspect/scan-all.sh /work/repo "${2:-}"
     ;;
 
   export)
